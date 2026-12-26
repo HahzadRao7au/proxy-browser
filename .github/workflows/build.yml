@@ -287,7 +287,7 @@ jobs:
               }
 
               private void clearData() {
-                  CookieManager.getInstance().removeAllCookies(null);
+                  android.webkit.CookieManager.getInstance().removeAllCookies(null);
                   WebStorage.getInstance().deleteAllData();
                   if (web != null) web.clearCache(true);
                   status.setText("Data saaf ho gaya.");
