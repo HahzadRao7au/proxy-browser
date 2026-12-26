@@ -1,0 +1,309 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/my/proxybrowser app/src/main/assets
+
+          cat > settings.gradle << 'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "ProxyBrowser"
+          include ':app'
+          EOF
+
+          echo "android.useAndroidX=true" > gradle.properties
+
+          cat > app/build.gradle << 'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.my.proxybrowser'
+              compileSdk 34
+              defaultConfig { applicationId 'com.my.proxybrowser'; minSdk 28; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          dependencies { implementation 'androidx.webkit:webkit:1.11.0' }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml << 'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="Proxy Browser" android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/assets/spoof.js << 'EOF'
+          (function () {
+            var LAT = __LAT__, LON = __LON__, TZ = "__TZ__", LANG = "__LANG__";
+            function def(o, k, v) { try { Object.defineProperty(o, k, { value: v, configurable: true, writable: true }); } catch (e) {} }
+            function get(o, k, f) { try { Object.defineProperty(o, k, { get: f, configurable: true }); } catch (e) {} }
+
+            function pos() {
+              return { coords: { latitude: LAT, longitude: LON, accuracy: 1500, altitude: null,
+                altitudeAccuracy: null, heading: null, speed: null }, timestamp: Date.now() };
+            }
+            if (navigator.geolocation) {
+              var G = Object.getPrototypeOf(navigator.geolocation);
+              def(G, "getCurrentPosition", function (ok) { setTimeout(function () { ok(pos()); }, 100); });
+              def(G, "watchPosition", function (ok) { setTimeout(function () { ok(pos()); }, 100); return 1; });
+              def(G, "clearWatch", function () {});
+            }
+
+            ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCDataChannel"].forEach(function (k) { def(window, k, undefined); });
+            get(Navigator.prototype, "language", function () { return LANG; });
+            get(Navigator.prototype, "languages", function () { return [LANG, "en"]; });
+
+            var DTF = Intl.DateTimeFormat;
+            function opts(o) { var r = Object.assign({}, o); if (!r.timeZone) r.timeZone = TZ; return r; }
+            function NewDTF(l, o) { return new DTF(l || LANG, opts(o)); }
+            NewDTF.prototype = DTF.prototype;
+            NewDTF.supportedLocalesOf = DTF.supportedLocalesOf;
+            def(Intl, "DateTimeFormat", NewDTF);
+
+            var P = Date.prototype;
+            ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"].forEach(function (k) {
+              var real = P[k];
+              def(P, k, function (l, o) { return real.call(this, l || LANG, opts(o)); });
+            });
+
+            var fmt = new DTF("en-US", { timeZone: TZ, hourCycle: "h23", year: "numeric", month: "numeric",
+              day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" });
+            function offset(d) {
+              var t = d.getTime(); if (isNaN(t)) return NaN;
+              var p = {}; fmt.formatToParts(d).forEach(function (x) { p[x.type] = +x.value; });
+              var local = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+              return Math.round((Math.floor(t / 1000) * 1000 - local) / 60000);
+            }
+            def(P, "getTimezoneOffset", function () { return offset(this); });
+            function shift(d) { return new Date(d.getTime() - offset(d) * 60000); }
+            ["FullYear", "Month", "Date", "Day", "Hours", "Minutes"].forEach(function (n) {
+              def(P, "get" + n, function () { return isNaN(this.getTime()) ? NaN : shift(this)["getUTC" + n](); });
+            });
+            function text(d) {
+              var s = shift(d).toUTCString().split(" "), o = -offset(d), a = Math.abs(o);
+              var z = "GMT" + (o < 0 ? "-" : "+") + String(Math.floor(a / 60)).padStart(2, "0") + String(a % 60).padStart(2, "0");
+              return { date: s[0].replace(",", "") + " " + s[2] + " " + s[1] + " " + s[3], time: s[4] + " " + z };
+            }
+            def(P, "toDateString", function () { return isNaN(this.getTime()) ? "Invalid Date" : text(this).date; });
+            def(P, "toTimeString", function () { return isNaN(this.getTime()) ? "Invalid Date" : text(this).time; });
+            def(P, "toString", function () {
+              if (isNaN(this.getTime())) return "Invalid Date";
+              var x = text(this); return x.date + " " + x.time;
+            });
+          })();
+          EOF
+
+          cat > app/src/main/java/com/my/proxybrowser/MainActivity.java << 'EOF'
+          package com.my.proxybrowser;
+
+          import android.app.Activity;
+          import android.content.SharedPreferences;
+          import android.os.Bundle;
+          import android.util.Base64;
+          import android.view.View;
+          import android.webkit.*;
+          import android.widget.*;
+          import androidx.webkit.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+          import org.json.JSONObject;
+
+          public class MainActivity extends Activity {
+              private EditText host, port, user, pass, url;
+              private TextView status;
+              private Button connect;
+              private LinearLayout setup, browser;
+              private WebView web;
+              private SharedPreferences prefs;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  prefs = getSharedPreferences("proxy", MODE_PRIVATE);
+                  LinearLayout root = column();
+                  root.setFitsSystemWindows(true);
+
+                  setup = column();
+                  setup.setPadding(40, 60, 40, 40);
+                  host = field("Proxy host (IP)", "host");
+                  port = field("Port", "port");
+                  user = field("Username (optional)", "user");
+                  pass = field("Password (optional)", "pass");
+                  pass.setInputType(129);
+                  connect = button("Connect", v -> connect());
+                  status = new TextView(this);
+                  for (View v : new View[]{host, port, user, pass, connect,
+                          button("Cookies / data saaf karein", v -> clearData()), status}) setup.addView(v);
+
+                  browser = column();
+                  browser.setVisibility(View.GONE);
+                  url = new EditText(this);
+                  url.setSingleLine(true);
+                  url.setHint("Website likhein");
+                  LinearLayout bar = new LinearLayout(this);
+                  bar.addView(url, new LinearLayout.LayoutParams(0, -2, 1));
+                  bar.addView(button("Go", v -> go()));
+                  bar.addView(button("Proxy", v -> { browser.setVisibility(View.GONE); setup.setVisibility(View.VISIBLE); }));
+                  browser.addView(bar);
+
+                  root.addView(setup);
+                  root.addView(browser, new LinearLayout.LayoutParams(-1, -1));
+                  setContentView(root);
+              }
+
+              private LinearLayout column() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  return l;
+              }
+
+              private EditText field(String hint, String key) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint);
+                  e.setSingleLine(true);
+                  e.setText(prefs.getString(key, ""));
+                  return e;
+              }
+
+              private Button button(String label, View.OnClickListener c) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setOnClickListener(c);
+                  return b;
+              }
+
+              private static String str(EditText e) { return e.getText().toString().trim(); }
+
+              private void connect() {
+                  if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
+                          || !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                      status.setText("Android System WebView ko Play Store se update karein.");
+                      return;
+                  }
+                  final String h = str(host), u = str(user), p = str(pass);
+                  final int n;
+                  try { n = Integer.parseInt(str(port)); } catch (Exception e) { status.setText("Port ghalat hai."); return; }
+                  if (h.isEmpty() || n < 1 || n > 65535) { status.setText("Host aur port sahi likhein."); return; }
+                  prefs.edit().putString("host", h).putString("port", "" + n).putString("user", u).putString("pass", p).apply();
+                  status.setText("Proxy check ho rahi hai...");
+                  connect.setEnabled(false);
+                  new Thread(() -> {
+                      try {
+                          Proxy proxy = new Proxy(Proxy.Type.HTTP, new InetSocketAddress(h, n));
+                          HttpURLConnection c = (HttpURLConnection) new URL("http://ip-api.com/json").openConnection(proxy);
+                          c.setConnectTimeout(20000);
+                          c.setReadTimeout(20000);
+                          if (!u.isEmpty()) c.setRequestProperty("Proxy-Authorization",
+                                  "Basic " + Base64.encodeToString((u + ":" + p).getBytes("UTF-8"), Base64.NO_WRAP));
+                          if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode());
+                          StringBuilder s = new StringBuilder();
+                          try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"))) {
+                              String line;
+                              while ((line = r.readLine()) != null) s.append(line);
+                          }
+                          JSONObject j = new JSONObject(s.toString());
+                          if (!"success".equals(j.optString("status"))) throw new IOException("Location nahi mili");
+                          runOnUiThread(() -> start(j, h, n, u, p));
+                      } catch (Exception e) {
+                          runOnUiThread(() -> { connect.setEnabled(true); status.setText("Proxy fail: " + e.getMessage()); });
+                      }
+                  }).start();
+              }
+
+              private void start(JSONObject j, String h, int n, String u, String p) {
+                  try {
+                      String tz = j.getString("timezone"), cc = j.getString("countryCode");
+                      if (!tz.matches("[A-Za-z0-9_+/\\-]+") || !cc.matches("[A-Z]{2}")) throw new IOException("Ghalat jawab");
+                      String js;
+                      try (Scanner s = new Scanner(getAssets().open("spoof.js"), "UTF-8")) { js = s.useDelimiter("\\A").next(); }
+                      js = js.replace("__LAT__", "" + j.getDouble("lat")).replace("__LON__", "" + j.getDouble("lon"))
+                              .replace("__TZ__", tz).replace("__LANG__", "en-" + cc);
+                      final String script = js;
+                      final String info = "IP " + j.getString("query") + " - " + j.optString("city") + ", " + cc;
+
+                      if (web != null) { browser.removeView(web); web.destroy(); }
+                      web = new WebView(this);
+                      WebSettings ws = web.getSettings();
+                      ws.setJavaScriptEnabled(true);
+                      ws.setDomStorageEnabled(true);
+                      ws.setGeolocationEnabled(false);
+                      ws.setAllowFileAccess(false);
+                      WebViewCompat.addDocumentStartJavaScript(web, script, Collections.singleton("*"));
+                      web.setWebViewClient(new WebViewClient() {
+                          private int tries = 0;
+                          @Override
+                          public void onReceivedHttpAuthRequest(WebView v, HttpAuthHandler handler, String realmHost, String realm) {
+                              if (realmHost.startsWith(h) && !u.isEmpty() && tries++ < 3) handler.proceed(u, p);
+                              else handler.cancel();
+                          }
+                          @Override
+                          public void onPageFinished(WebView v, String link) { tries = 0; url.setText(link); }
+                      });
+                      browser.addView(web, new LinearLayout.LayoutParams(-1, -1));
+
+                      ProxyConfig config = new ProxyConfig.Builder().addProxyRule("http://" + h + ":" + n).build();
+                      ProxyController.getInstance().setProxyOverride(config, getMainExecutor(), () -> {
+                          setup.setVisibility(View.GONE);
+                          browser.setVisibility(View.VISIBLE);
+                          connect.setEnabled(true);
+                          status.setText("");
+                          Toast.makeText(this, info, Toast.LENGTH_LONG).show();
+                          web.loadUrl("https://browserleaks.com/ip");
+                      });
+                  } catch (Exception e) {
+                      connect.setEnabled(true);
+                      status.setText("Error: " + e.getMessage());
+                  }
+              }
+
+              private void go() {
+                  String s = str(url);
+                  if (web == null || s.isEmpty()) return;
+                  if (!s.startsWith("http://") && !s.startsWith("https://")) {
+                      s = s.contains(".") && !s.contains(" ") ? "https://" + s : "https://duckduckgo.com/?q=" + URLEncoder.encode(s);
+                  }
+                  web.loadUrl(s);
+              }
+
+              private void clearData() {
+                  CookieManager.getInstance().removeAllCookies(null);
+                  WebStorage.getInstance().deleteAllData();
+                  if (web != null) web.clearCache(true);
+                  status.setText("Data saaf ho gaya.");
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (browser.getVisibility() == View.VISIBLE && web != null && web.canGoBack()) web.goBack();
+                  else super.onBackPressed();
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ProxyBrowser-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
